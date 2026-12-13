@@ -458,6 +458,12 @@ bool FGroveCompare::RunTest(const FString &)
                     Track.Mesh = Original;
             C->Interact(Ice, 30, FVector::ForwardVector);
             C->Interact(Impact, 30, FVector::ForwardVector);
+            int32 VisibleScans = 0;
+            if (C->Visuals)
+                for (const auto &Clip : C->Visuals->Clips)
+                    if (Clip.Track.Module == EGroveModule::Reveal && Clip.Started)
+                        ++VisibleScans;
+            TestEqual(TEXT("Both outline and regeneration exist before unbinding"), VisibleScans, 2);
             M->SetStaticMesh(nullptr);
             Stage.Bus->Tick(.2f);
             TestTrue(TEXT("Missing mesh never spawns reveal"), C->Visuals &&
@@ -466,8 +472,9 @@ bool FGroveCompare::RunTest(const FString &)
                       }));
             M->SetStaticMesh(Original);
             Stage.Bus->Tick(.2f);
-            TestTrue(TEXT("Reveal rebinds"), C->Visuals && C->Visuals->Clips.ContainsByPredicate([](const auto &Clip) {
-                return Clip.Track.Module == EGroveModule::Reveal && Clip.Started;
+            TestTrue(TEXT("Only active scan rebinds"), C->Visuals && C->Visuals->Clips.ContainsByPredicate([](const auto &Clip) {
+                return Clip.Track.Module == EGroveModule::Reveal && Clip.Started &&
+                       Clip.Track.Phase == EGroveVisualPhase::Active && Clip.Age >= .39f;
             }));
         }
         C->ResetInteraction();

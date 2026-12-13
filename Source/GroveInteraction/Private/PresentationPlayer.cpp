@@ -702,10 +702,16 @@ void UInteractionPresentationPlayer::Advance(float Seconds)
         if (Comp)
             Selection = Comp->MeshComponent;
         for (auto &C : Clips)
-            if (!C.Finished && Follows(C.Track) && C.Track.Module != Mod::Audio)
-            {
+        {
+            if (C.Finished)
+                continue;
+            // A one-shot outline is a copy of the old mesh, not free-flying debris.
+            // Retire it on replacement. Only active scans may bind to the new shape.
+            if (C.Track.Module == Mod::Reveal && !Follows(C.Track))
+                C.Finished = true;
+            else if (Follows(C.Track) && C.Track.Module != Mod::Audio)
                 Remove(C);
-            }
+        }
         Rebind();
     }
     Coated = false;
