@@ -1,0 +1,26 @@
+{
+    "FileVersion": 3,
+    "Version": 7,
+    "VersionName": "1.4.0",
+    "FriendlyName": "Grove Interaction",
+    "Category": "Gameplay",
+    "CanContainContent": true,
+    "Modules": [
+        {
+            "Name": "GroveInteraction",
+            "Type": "Runtime",
+            "LoadingPhase": "PreDefault"
+        },
+        {
+            "Name": "GroveInteractionEditor",
+            "Type": "Editor",
+            "LoadingPhase": "PostEngineInit"
+        }
+    ],
+    "Plugins": [
+        {
+            "Name": "Niagara",
+            "Enabled": true
+        }
+    ]
+}
