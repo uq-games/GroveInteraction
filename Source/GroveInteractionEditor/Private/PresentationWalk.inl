@@ -13,6 +13,7 @@ struct FVisualWalk : FModels
     const TCHAR *Ids[10] = {TEXT("Freeze"), TEXT("Burn"),       TEXT("Explode"), TEXT("Break"), TEXT("Collapse"),
                             TEXT("Impact"), TEXT("AreaEffect"), TEXT("Push"),    TEXT("Thaw"),  TEXT("Regenerate")};
     int32 V = 0, Part = 0;
+    int32 LayoutRetries = 0;
     bool Open()
     {
         if (!FParse::Value(FCommandLine::Get(), TEXT("GroveProof="), Dir))
@@ -200,8 +201,17 @@ struct FVisualWalk : FModels
             P->InputTag = GroveTags::Impact;
             P->Power = 30;
             P->Simulated.AddTag(GroveTags::Frozen);
-            if (!Check(Press(TEXT("按规则预演")), TEXT("Rule preview button")))
+            // Undo and property restores rebuild the virtualized detail tree. Retry
+            // only while the real Slate button is absent. Never replay a click.
+            if (!Press(TEXT("按规则预演")))
+            {
+                if (++LayoutRetries < 8)
+                    return false;
+                Snap(TEXT("MissingPreview"));
+                Test.AddError(FString::Printf(TEXT("View %d: rule preview button unavailable"), Step));
                 return true;
+            }
+            LayoutRetries = 0;
             if (Step == 26 && P->Active())
                 P->Scrub(.055f);
             Check(P->Active() == (Step == 26), TEXT("Re-evaluate threshold at constant input"));

@@ -1,18 +1,38 @@
 #include "Interaction/Interaction.h"
+#include "GroveFrostRenderer.h"
 #include "Components/SceneComponent.h"
+#include "GroveContactShade.h"
 #include "Engine/World.h"
+#include "HAL/IConsoleManager.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogGroveInteraction, Log, All);
+
+namespace
+{
+TAutoConsoleVariable<int32> SpatialIndex(TEXT("gis.SpatialIndex"), 1,
+    TEXT("Use the per-world XY grid for local sweeps. 0 runs the linear reference query."));
+
+FIntPoint GridCell(const FVector &P)
+{
+    // Clamp before converting. Very long segments and world-sized radii take the linear path.
+    auto Coord = [](double Axis) {
+        return FMath::FloorToInt32(FMath::Clamp(Axis / 256.0, -1.e9, 1.e9));
+    };
+    return FIntPoint(Coord(P.X), Coord(P.Y));
+}
+}
 
 namespace GroveTags
 {
 UE_DEFINE_GAMEPLAY_TAG(FireImpact, "Grove.Input.FireImpact");
 UE_DEFINE_GAMEPLAY_TAG(Water, "Grove.Input.Water");
+UE_DEFINE_GAMEPLAY_TAG(WaterGround, "Grove.Input.WaterGround");
 UE_DEFINE_GAMEPLAY_TAG(Ice, "Grove.Input.Ice");
 UE_DEFINE_GAMEPLAY_TAG(Landed, "Grove.Input.Landed");
 UE_DEFINE_GAMEPLAY_TAG(Heat, "Grove.Input.Heat");
 UE_DEFINE_GAMEPLAY_TAG(Frozen, "Grove.State.Frozen");
+UE_DEFINE_GAMEPLAY_TAG(Brittle, "Grove.State.Brittle");
 UE_DEFINE_GAMEPLAY_TAG(Falling, "Grove.State.Falling");
 UE_DEFINE_GAMEPLAY_TAG(Zone, "Grove.State.Zone");
 UE_DEFINE_GAMEPLAY_TAG(Restoring, "Grove.State.Restoring");
@@ -38,11 +58,24 @@ TStatId UInteractionSubsystem::GetStatId() const
 
 void UInteractionSubsystem::Deinitialize()
 {
+    FGroveContactShade::Maintain(*this, true);
     CanAdvance.Unbind();
     Active.Empty();
+    Watching.Empty();
     Components.Empty();
+    if (IsValid(FrostRenderer))
+        FrostRenderer->Clear();
+    FrostRenderer = nullptr;
     SurfaceOwners.Empty();
+    VisualCounts.Empty();
+    ContactShades = 0;
+    BoughEmitters = 0;
     History.Empty();
+    for (auto &Pair : Endpoints)
+        if (auto *Body = Pair.Value.Position.Get(); Body && Pair.Value.Moved.IsValid())
+            Body->TransformUpdated.Remove(Pair.Value.Moved);
+    Grid.Empty();
+    Untracked = 0;
     Endpoints.Empty();
     Queue.Empty();
     Timers.Empty();
@@ -60,13 +93,168 @@ int32 UInteractionSubsystem::Register(USceneComponent *Position, EInteractionGro
 {
     if (!IsValid(Position) || Position->GetWorld() != GetWorld() || !Receiver.IsBound())
         return 0;
-    Endpoints.Add(++LastHandle, FEndpoint{Position, Group, MoveTemp(Receiver)});
-    return LastHandle;
+    const int32 Id = ++LastHandle;
+    auto &Item = Endpoints.Add(Id);
+    Item.Position = Position;
+    Item.Group = Group;
+    Item.Receiver = MoveTemp(Receiver);
+    if (Position->IsRegistered())
+        TrackPosition(Id, Item, Position);
+    else
+        ++Untracked; // Unregistered components do not broadcast TransformUpdated.
+    return Id;
+}
+
+void UInteractionSubsystem::TrackPosition(int32 Handle, FEndpoint &Entry, USceneComponent *Body)
+{
+    Entry.Cell = GridCell(Body->GetComponentLocation());
+    Grid.FindOrAdd(Entry.Cell).Add(Handle);
+    Entry.Moved = Body->TransformUpdated.AddWeakLambda(
+        this, [this, Handle](USceneComponent *Moved, EUpdateTransformFlags, ETeleportType) {
+            MoveEndpoint(Handle, Moved);
+        });
+}
+
+bool UInteractionSubsystem::RefreshPosition(int32 Handle)
+{
+    auto *Entry = Endpoints.Find(Handle);
+    auto *Body = Entry ? Entry->Position.Get() : nullptr;
+    if (!Body || Body->GetWorld() != GetWorld())
+        return false;
+    if (Body->IsRegistered())
+    {
+        if (Entry->Moved.IsValid())
+            MoveEndpoint(Handle, Body);
+        else
+        {
+            --Untracked;
+            TrackPosition(Handle, *Entry, Body);
+        }
+    }
+    else if (Entry->Moved.IsValid())
+    {
+        Body->TransformUpdated.Remove(Entry->Moved);
+        Entry->Moved.Reset();
+        RemoveFromCell(Entry->Cell, Handle);
+        ++Untracked;
+    }
+    return true;
+}
+
+void UInteractionSubsystem::RemoveFromCell(FIntPoint Cell, int32 Handle)
+{
+    if (auto *Bucket = Grid.Find(Cell))
+    {
+        Bucket->RemoveSingleSwap(Handle, EAllowShrinking::No);
+        if (Bucket->IsEmpty())
+            Grid.Remove(Cell);
+    }
+}
+
+void UInteractionSubsystem::MoveEndpoint(int32 Handle, const USceneComponent *Position)
+{
+    auto *Entry = Endpoints.Find(Handle);
+    if (!Entry)
+        return;
+    const auto Next = GridCell(Position->GetComponentLocation());
+    if (Next != Entry->Cell)
+    {
+        RemoveFromCell(Entry->Cell, Handle);
+        Entry->Cell = Next;
+        Grid.FindOrAdd(Next).Add(Handle);
+    }
+}
+
+bool UInteractionSubsystem::GatherCandidates(FVector Start, FVector End, float Radius,
+                                              TArray<FSetElementId, TInlineAllocator<64>> &Ids)
+{
+    if (Endpoints.Num() < 64 || Untracked || SpatialIndex.GetValueOnGameThread() <= 0)
+        return false;
+    const auto Lo = GridCell(Start.ComponentMin(End) - FVector(Radius));
+    const auto Hi = GridCell(Start.ComponentMax(End) + FVector(Radius));
+    const int64 Cells = (int64(Hi.X) - Lo.X + 1) * (int64(Hi.Y) - Lo.Y + 1);
+    if (Cells > FMath::Min(4096, Endpoints.Num() / 4))
+        return false;
+    // World rebasing can bypass the per-component movement notification.
+    if (GridOrigin != GetWorld()->OriginLocation)
+    {
+        GridOrigin = GetWorld()->OriginLocation;
+        for (const auto &Pair : Endpoints)
+            if (const auto *Body = Pair.Value.Position.Get())
+                MoveEndpoint(Pair.Key, Body);
+    }
+    for (int32 X = Lo.X; X <= Hi.X; ++X)
+        for (int32 Y = Lo.Y; Y <= Hi.Y; ++Y)
+            if (const auto *Bucket = Grid.Find(FIntPoint(X, Y)))
+            {
+                if (Ids.Num() + Bucket->Num() > Endpoints.Num() / 3)
+                    return false;
+                for (int32 Handle : *Bucket)
+                    Ids.Add(Endpoints.FindId(Handle));
+            }
+    // Preserve the original iteration order, including holes reused after an unregister.
+    // IDs live only until the next map mutation. No receiver runs while collecting this pulse.
+    Ids.Sort([](FSetElementId A, FSetElementId B) { return A.AsInteger() < B.AsInteger(); });
+    return true;
+}
+
+void UInteractionSubsystem::NearbyFractures(const FVector &Point, double Radius, const AActor *Ignore,
+                                            TArray<UInteractionComponent *> &Out)
+{
+    Out.Reset();
+    if (!GetWorld() || Point.ContainsNaN() || !FMath::IsFinite(Radius) || Radius <= 0.)
+        return;
+    // Keep just the closest sources. Ties retain the same endpoint order on both paths.
+    TArray<double, TInlineAllocator<16>> Distances;
+    auto Visit = [&](const auto &Pair) {
+        auto *Body = Pair.Value.Position.Get();
+        if (!Body || Body->GetOwner() == Ignore)
+            return;
+        const double D = FVector::DistSquaredXY(Point, Body->GetComponentLocation());
+        if (D > FMath::Square(Radius) || (Distances.Num() == 16 && D >= Distances.Last()))
+            return;
+        auto *Slot = Components.Find(Pair.Key);
+        auto *C = Slot ? Slot->Get() : nullptr;
+        if (!C || !C->IsRegistered() || !IsValid(C->Fracture.Get()) || !IsValid(C->GetOwner()))
+            return;
+        if (Distances.Num() == 16)
+        {
+            Distances.Pop(EAllowShrinking::No);
+            Out.Pop(EAllowShrinking::No);
+        }
+        int32 At = Distances.Num();
+        while (At && Distances[At - 1] > D)
+            --At;
+        Distances.Insert(D, At);
+        Out.Insert(C, At);
+    };
+    TArray<FSetElementId, TInlineAllocator<64>> Ids;
+    if (GatherCandidates(Point, Point, Radius, Ids))
+    {
+        for (auto Id : Ids)
+            Visit(Endpoints.Get(Id));
+    }
+    else
+    {
+        for (const auto &Pair : Endpoints)
+            Visit(Pair);
+    }
 }
 
 void UInteractionSubsystem::Unregister(int32 Handle)
 {
-    Endpoints.Remove(Handle);
+    if (auto *Item = Endpoints.Find(Handle))
+    {
+        if (Item->Moved.IsValid())
+        {
+            if (auto *Body = Item->Position.Get())
+                Body->TransformUpdated.Remove(Item->Moved);
+            RemoveFromCell(Item->Cell, Handle);
+        }
+        else
+            --Untracked;
+        Endpoints.Remove(Handle);
+    }
     Components.Remove(Handle);
     for (int32 i = Head; i < Queue.Num(); ++i)
         if (Queue[i].Event.Source == Handle)
@@ -147,20 +335,35 @@ void UInteractionSubsystem::Sweep(int32 Source, EInteractionGroup Mask, FVector 
         TRACE_CPUPROFILER_EVENT_SCOPE(GIS_SpatialQuery);
         // Freeze membership for this pulse. Receivers can unregister or issue new sweeps.
         TGuardValue<bool> Guard(bDispatching, true);
-        for (const auto &Pair : Endpoints)
-        {
+        const bool PointQuery = Start.Equals(End);
+        auto Visit = [&](const auto &Pair) {
+            ++SweepStats.Candidates;
             if (Pair.Key == Source || !(uint8(Pair.Value.Group) & uint8(Mask)))
-                continue;
+                return;
             const auto *Body = Pair.Value.Position.Get();
             if (!Body)
-                continue;
+                return;
             FVector Point = Body->GetComponentLocation();
             Point.Z = 0;
-            const FVector Near = Start.Equals(End) ? Start : FMath::ClosestPointOnSegment(Point, Start, End);
+            const FVector Near = PointQuery ? Start : FMath::ClosestPointOnSegment(Point, Start, End);
             if (FVector::DistSquared(Point, Near) > FMath::Square(double(Radius)))
-                continue;
+                return;
+            ++SweepStats.Matches;
             Send(Source, Pair.Key, Tag, Strength, Direction.IsNearlyZero() ? Point - Near : Direction, Path, 0,
                  &Shape);
+        };
+        TArray<FSetElementId, TInlineAllocator<64>> Ids;
+        if (GatherCandidates(Start, End, Radius, Ids))
+        {
+            ++SweepStats.Indexed;
+            for (auto Id : Ids)
+                Visit(Endpoints.Get(Id));
+        }
+        else
+        {
+            ++SweepStats.Linear;
+            for (const auto &Pair : Endpoints)
+                Visit(Pair);
         }
     }
     if (!bDispatching)
@@ -226,6 +429,8 @@ void UInteractionSubsystem::Tick(float Dt)
     if (!Running())
         return;
     Clock += Dt;
+    if (!RestingContacts.IsEmpty())
+        FGroveContactShade::Maintain(*this);
     if (!Active.IsEmpty())
     {
         TRACE_CPUPROFILER_EVENT_SCOPE(GIS_Active);
@@ -233,9 +438,13 @@ void UInteractionSubsystem::Tick(float Dt)
         // New actions enter next frame. Never retain a pointer into Active during a callback.
         for (int32 i = Active.Num() - 1; i >= 0; --i)
         {
-            auto *C = Active[i].Get();
+            const auto Weak = Active[i];
+            auto *C = Weak.Get();
             if (!C || !C->Advance(Dt))
+            {
+                Watching.Remove(Weak);
                 Active.RemoveAtSwap(i, 1, EAllowShrinking::No);
+            }
         }
     }
     Timers.RemoveAll([this](const FMessage &M) {
@@ -250,7 +459,10 @@ void UInteractionSubsystem::Tick(float Dt)
 
 void UInteractionSubsystem::Watch(UInteractionComponent *C)
 {
-    Active.AddUnique(C);
+    bool AlreadyWatching = false;
+    Watching.Add(C, &AlreadyWatching);
+    if (!AlreadyWatching)
+        Active.Add(C);
 }
 
 FInteractionPath UInteractionSubsystem::NextPulse(const FInteractionPath &Path, const FInteractionEvent &Parent)

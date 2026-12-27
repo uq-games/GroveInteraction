@@ -1,4 +1,6 @@
 #include "InteractionPreview.h"
+#include "GroveRuleText.h"
+#include "GroveFractureTools.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
 #include "ContentBrowserModule.h"
@@ -93,7 +95,7 @@ FString Summary(const UInteractionBehavior *B)
     if (auto *Area = Cast<UAreaEffectBehavior>(B))
         return FString::Printf(TEXT("R %.0f cm  ·  %.2g s"), Area->Radius, Area->Lifetime);
     if (auto *Impact = Cast<UImpactBehavior>(B))
-        return FString::Printf(TEXT("半宽 %.0f cm"), Impact->Radius);
+        return Impact->FeedbackOnly ? TEXT("仅命中反馈") : FString::Printf(TEXT("半宽 %.0f cm"), Impact->Radius);
     return B->Seconds() > 0 ? FString::Printf(TEXT("%.2g s"), B->Seconds()) : FString();
 }
 void Redraw(FUtilities Utilities)
@@ -417,6 +419,7 @@ void BehaviorRow(IDetailCategoryBuilder &Category, FSession S, FUtilities Tools,
 }
 
 #include "InteractionModelRows.inl"
+#include "FractureRows.inl"
 
 void PreviewRows(IDetailCategoryBuilder &Category, FSession S)
 {
@@ -453,27 +456,36 @@ void PreviewRows(IDetailCategoryBuilder &Category, FSession S)
     })];
     Controls->AddSlot()[Action(TEXT("按规则预演"),[S]{
         TArray<FName> Actions;
-        auto Tags=S->Simulated;Tags.AppendTags(S->View->InitialTags);
-        auto Rules=S->View->Rules;
-        Rules.StableSort([](const auto& A,const auto& B){return A.Priority>B.Priority;});
+        auto Tags = S->Simulated;
+        Tags.AppendTags(S->View->InitialTags);
+        TMap<FGameplayTag, FInteractionAttribute> Values;
+        for (auto A : S->View->Attributes)
+        {
+            A.Set(A.Value);
+            Values.Add(A.Key, A);
+        }
+        auto Rules = S->View->Rules;
+        Rules.StableSort([](const auto &A, const auto &B) { return A.Priority > B.Priority; });
         FString Why;
-        for(auto& R:Rules){
+        for (auto &R : Rules)
+        {
             R.Migrate();
-            if(R.Trigger!=S->InputTag)continue;
-            FString Line=FString::JoinBy(R.Actions,TEXT(" → "),[](auto K){return K.ToString();});
-            FString Reason;
-            if(!R.Matches(S->InputTag,S->Power))Reason=TEXT("强度不足或不符");
-            else if(!Tags.HasAll(R.Required)||(!R.Any.IsEmpty()&&!Tags.HasAny(R.Any))||Tags.HasAny(R.Forbidden))Reason=TEXT("不满足状态 ")+R.Required.ToStringSimple();
-            else if(!R.ContextRequired.IsEmpty()||!R.ContextAny.IsEmpty())Reason=TEXT("需要外部事件上下文");
-            else for(auto& Cond:R.Conditions){
-                auto* Attr=S->View->Attributes.FindByPredicate([&](const auto& V){return V.Key==Cond.Key;});
-                if(!Attr||!Cond.Pass(Attr->Value))Reason=TEXT("属性条件未通过");
+            if (R.Trigger != S->InputTag)
+                continue;
+            const auto Decision = GroveRules::Evaluate(R, S->InputTag, S->Power, Tags, {}, Values);
+            const bool Match = Decision.Reason == GroveRules::EReason::Match;
+            const FString Line = FString::JoinBy(R.Actions, TEXT(" → "), [](FName K) { return K.ToString(); });
+            Why += Line + TEXT(" · ") + (Match ? FString(TEXT("匹配")) : GrovePluginEditor::RuleReason(Decision)) + TEXT("  ");
+            if (Match)
+            {
+                Actions.Append(R.Actions);
+                if (R.StopAfterMatch)
+                    break;
             }
-            Why+=Line+TEXT(" · ")+(Reason.IsEmpty()?FString(TEXT("匹配")):Reason)+TEXT("  ");
-            if(Reason.IsEmpty()){Actions.Append(R.Actions);if(R.StopAfterMatch)break;}
         }
         S->PreviewPlan(Actions);
-        S->Message=(Why.IsEmpty()?FString(TEXT("无对应规则")):Why)+TEXT("  仅示意；物理、外部命中和后续传播需 PIE 验证。")+S->Message;
+        S->Message = (Why.IsEmpty() ? FString(TEXT("无对应规则")) : Why) +
+                     TEXT("  物理、外部命中和后续传播需在 PIE 验证。") + S->Message;
     })];
     Group.AddWidgetRow().WholeRowContent()[Controls];
     auto Contact=SNew(SHorizontalBox);
@@ -732,6 +744,11 @@ class FInteractionDetails final : public IDetailCustomization
             PlayRows(Category, S);
         else
             PreviewRows(Category, S);
+        // Keep playback within the first viewport while the fracture tools measure their wrapped rows.
+        if (!PIE && (C->Fracture || C->GroundContactMaterial ||
+                     FirstModelBehavior<UBreakBehavior>(S) || FirstModelBehavior<UExplodeBehavior>(S)))
+            FractureRows(Category, S, Tools, Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UInteractionComponent, Fracture)),
+                         Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UInteractionComponent, GroundContactMaterial)));
         auto &Attributes = Category.AddGroup("GroveAttributes", Label(TEXT("属性与初始标签")));
         for (FName Name : {FName("Attributes"), FName("InitialTags")})
         {

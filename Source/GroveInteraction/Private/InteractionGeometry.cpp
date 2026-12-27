@@ -3,8 +3,11 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SplineMeshComponent.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshSocket.h"
+#include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "NiagaraComponent.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 FString FInteractionGeometry::Problem() const
 {
@@ -23,6 +26,8 @@ FInteractionGeometry FInteractionGeometry::Resolve(AActor *Owner, FName Selectio
                                                    const UBurnBehavior *Fire)
 {
     FInteractionGeometry R;
+    if (Fall)
+        R.RestAngle = FMath::Clamp(Fall->RestAngle, 1.f, 90.f);
     if (!IsValid(Owner) || !Owner->GetRootComponent())
     {
         R.Error = TEXT("请打开视口并添加带模型的静态网格组件");
@@ -84,6 +89,24 @@ FInteractionGeometry FInteractionGeometry::Resolve(AActor *Owner, FName Selectio
     Foot.Z = Box.Min.Z;
     FVector Tip = Foot;
     Tip.Z = Box.Max.Z;
+    static const FName RootName(TEXT("GroveRoot")), CrownName(TEXT("GroveCrown"));
+    const auto *RootSocket = M->GetStaticMesh()->FindSocket(RootName);
+    const auto *CrownSocket = M->GetStaticMesh()->FindSocket(CrownName);
+    if (RootSocket || CrownSocket)
+    {
+        if (IsValid(RootSocket) && IsValid(CrownSocket) && !RootSocket->RelativeLocation.ContainsNaN() &&
+            !CrownSocket->RelativeLocation.ContainsNaN() &&
+            Box.ExpandBy(2.).IsInsideOrOn(RootSocket->RelativeLocation) &&
+            Box.ExpandBy(2.).IsInsideOrOn(CrownSocket->RelativeLocation) &&
+            CrownSocket->RelativeLocation.Z - RootSocket->RelativeLocation.Z > Box.GetSize().Z * .5)
+        {
+            Foot = R.LocalRoot = RootSocket->RelativeLocation;
+            Tip = R.LocalCrown = CrownSocket->RelativeLocation;
+            R.UsesStemSockets = true;
+        }
+        else
+            R.Warning += TEXT("GroveRoot 与 GroveCrown 需要成对设置且跨度超过模型高度的一半，已回退到边界中心。");
+    }
     R.Bottom = T.TransformPosition(Foot);
     R.Top = T.TransformPosition(Tip);
     R.Pivot = R.Bottom;
@@ -144,8 +167,37 @@ FTransform FInteractionGeometry::Pose(const FTransform &Origin, FVector P, FQuat
 }
 FQuat FInteractionGeometry::Target(FVector Dir) const
 {
-    return FQuat::FindBetweenNormals(FVector::UpVector, Dir) * Initial.GetRotation();
+    const FQuat Delta = FQuat::FindBetweenNormals(FVector::UpVector, Dir);
+    return (RestAngle >= 90 ? Delta : FQuat::Slerp(FQuat::Identity, Delta, RestAngle / 90.)) * Initial.GetRotation();
 }
+// Relative to the current mesh pivot, not the world origin. Shift shoots
+// sideways with compression and turn the outer tip back up a little.
+FVector FInteractionGeometry::BranchDeflection(const FVector4f &Bed, const FVector &Relative, FVector Axis, float Height)
+{
+    if (Bed.W <= 0.f || Axis.SizeSquared2D() < .0001)
+        return FVector::ZeroVector;
+    const float A = FMath::Clamp((Height - .22f) / .33f, 0.f, 1.f);
+    const float B = FMath::Clamp((Height - .55f) / .38f, 0.f, 1.f);
+    // The tips of dead branches can hang as low as the pivot in the source mesh.
+    // Pin the hinge itself, allowing wood outboard of the stem to flex even at h=0.
+    const float R2 = float(Relative.Cross(Axis).SizeSquared());
+    const float SideWeight = FMath::SmoothStep(.00018f, .00132f, R2 / (Bed.W * Bed.W));
+    const float Hinge = FMath::Max(SideWeight, FMath::SmoothStep(.001f, .012f, Height));
+    const float Soft = Hinge * FMath::SmoothStep(.11f, .57f, float(Axis.Size2D()));
+    // A downhill first sample must not pull the lower branches under the hinge.
+    const float Toe = FMath::Clamp(.85f - Bed.X, 0.f, 4.f) * (1.f - FMath::SmoothStep(.05f, .19f, Height));
+    const float Surface = FMath::Lerp(FMath::Lerp(Bed.X, Bed.Y, A), Bed.Z, B) + Toe;
+    const float Pressure = FMath::Clamp(Surface + 2.6f - float(Relative.Z), 0.f, Bed.W) * Soft;
+    if (Pressure <= 0.f)
+        return FVector::ZeroVector;
+    Axis = Axis.GetSafeNormal2D();
+    const FVector Side(-Axis.Y, Axis.X, 0);
+    const double Across = Side.Dot(Relative);
+    const double Flare = Across / FMath::Sqrt(Across*Across + 289.);
+    return Pressure * (Side * (.61 * Flare) + Axis * .19 + FVector::UpVector *
+        (1. + .098 * FMath::Clamp(Pressure / 9.f, 0.f, 1.f)));
+}
+
 FVector FInteractionGeometry::Start(const UCollapseBehavior &Fall) const
 {
     // A 1.1 hand-authored segment is relative to the Actor, even for asymmetric meshes.
@@ -153,6 +205,114 @@ FVector FInteractionGeometry::Start(const UCollapseBehavior &Fall) const
 }
 FVector FInteractionGeometry::Hit(const UCollapseBehavior &Fall, FVector Dir) const
 {
-    return Fall.AutoLength ? Pivot + FQuat::FindBetweenNormals(FVector::UpVector, Dir).RotateVector(Top - Pivot)
-                           : Start(Fall) + Dir * Fall.Length;
+    return SolveFall(Fall, Dir).Tip;
+}
+
+FInteractionGeometry::FFallPose FInteractionGeometry::SolveFall(const UCollapseBehavior &Fall, FVector Dir) const
+{
+    FFallPose Result;
+    Result.Angle = RestAngle;
+    Result.Rotation = Target(Dir);
+    if (!Fall.AutoLength)
+    {
+        Result.Tip = Start(Fall) + Dir * Fall.Length;
+        return Result;
+    }
+    Result.Tip = Pivot + (Result.Rotation * Initial.GetRotation().Inverse()).RotateVector(Top - Pivot);
+    auto *Body = Mesh.Get();
+    auto *World = Body ? Body->GetWorld() : nullptr;
+    const double Height = Top.Z - Pivot.Z;
+    if (!World || Fall.Pivot != EGrovePivot::Bottom || !FMath::IsFinite(Fall.TerrainRadius) ||
+        Fall.TerrainRadius <= 0 || Height < 1. || !Bottom.Equals(Pivot, .01) ||
+        !Dir.IsNormalized() || FMath::Abs(Dir.Z) > .0001)
+        return Result;
+
+    TRACE_CPUPROFILER_EVENT_SCOPE(GIS_FallTerrain);
+    // Trace a tapered envelope around the trunk. Interactive neighbours must still
+    // be reached by the Landed sweep, so they cannot prop up the falling tree.
+    const double Radius = FMath::Min(double(Fall.TerrainRadius), Height * .23);
+    const double Span = FMath::Clamp(.62 * Height, 70., 2400.);
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(GroveFallSupport), true, Body->GetOwner());
+    int32 Ignored = 0;
+    auto Floor = [&](const FVector &P, double &Z) {
+        const FVector Ray(0,0,Span);
+        for (;;)
+        {
+            FHitResult H;
+            Query.bTraceComplex = true;
+            if (!World->LineTraceSingleByChannel(H, P + Ray, P - Ray, ECC_Visibility, Query))
+            {
+                Query.bTraceComplex = false;
+                if (!World->LineTraceSingleByChannel(H, P + Ray, P - Ray, ECC_Visibility, Query))
+                    return false;
+            }
+            if (AActor *Other = H.GetActor(); Other && Other->FindComponentByClass<UInteractionComponent>())
+            {
+                if (Ignored >= 8)
+                    return false;
+                Query.AddIgnoredActor(Other);
+                ++Ignored;
+                continue;
+            }
+            if (!H.IsValidBlockingHit() || H.ImpactNormal.Z < .55)
+                return false;
+            Z = H.ImpactPoint.Z;
+            return true;
+        }
+    };
+    // Each pair is (distance from hinge / height, compressed radius / crown radius).
+    // A second pass accounts for the smaller horizontal reach on uphill ground.
+    constexpr double Stations[][2] = {{.22,.13},{.39,.43},{.55,.91},{.68,1.},{.80,.74},{.93,.33},{1.,.08}};
+    const FVector Axis = Top - Pivot;
+    const double Along = Axis.Dot(Dir);
+    const double Lean = FMath::Atan2(Along, Height);
+    const double InPlane = FMath::Sqrt(Height * Height + Along * Along);
+    FVector Bed = FVector::ZeroVector;
+    bool FullBed = false;
+    for (int32 Pass = 0; Pass < 2; ++Pass)
+    {
+        const auto Rotation = FQuat::Slerp(FQuat::Identity,
+            FQuat::FindBetweenNormals(FVector::UpVector, Dir), Result.Angle / 90.);
+        const auto Trunk = Rotation.RotateVector(Axis);
+        double Next = RestAngle;
+        int32 Samples = 0;
+        for (int32 I = 0; I < UE_ARRAY_COUNT(Stations); ++I)
+        {
+            const auto &Station = Stations[I];
+            const double Length = Station[0] * InPlane;
+            double Ground = 0;
+            if (!Floor(Pivot + FVector(Trunk.X, Trunk.Y, 0.) * Station[0], Ground))
+                continue;
+            // The same trace supplies the optional deformation under a limb.
+            if (I == 0) Bed.X = Ground;
+            if (I == 2) Bed.Y = Ground;
+            if (I == 5) Bed.Z = Ground;
+            ++Samples;
+            const double Rise = Ground + Radius * Station[1] - Pivot.Z;
+            Next = FMath::Min(Next, FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(Rise / Length, -1., 1.)) - Lean));
+        }
+        FullBed = Samples == UE_ARRAY_COUNT(Stations);
+        if (Samples == 0)
+            break;
+        Result.Samples = Samples;
+        const float Previous = Result.Angle;
+        Result.Angle = float(FMath::Clamp(Next, 1., double(RestAngle)));
+        if (FMath::Abs(Result.Angle - Previous) < .05f)
+            break;
+    }
+    if (Result.Angle != RestAngle)
+    {
+        const auto Delta = FQuat::FindBetweenNormals(FVector::UpVector, Dir);
+        const auto Rotation = FQuat::Slerp(FQuat::Identity, Delta, Result.Angle / 90.);
+        Result.Rotation = Rotation * Initial.GetRotation();
+        Result.Tip = Pivot + Rotation.RotateVector(Top - Pivot);
+    }
+    if (FullBed)
+    {
+        const FQuat Turn = Result.Rotation * Initial.GetRotation().Inverse();
+        const double OriginZ = Pivot.Z + Turn.RotateVector(Body->GetComponentLocation() - Pivot).Z;
+        const float Limit = FMath::Clamp(float(Size.GetMax() * .35), 2.f, 260.f);
+        Result.BranchFloor = FVector4f(FVector3f(Bed - FVector(OriginZ)), Limit);
+    }
+    return Result;
 }

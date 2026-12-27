@@ -121,6 +121,8 @@ FString UExplodeBehavior::CheckTrigger(FGameplayTag) const
 {
     if (!PositiveInteractionValue(Radius) || !PositiveInteractionValue(Strength))
         return TEXT("Explosion needs positive radius and strength.");
+    if (UseFracture && (!FMath::IsFinite(FragmentLifetime) || FragmentLifetime < .25f || FragmentLifetime > 12.f))
+        return TEXT("Explosion fragment lifetime must be in the range 0.25 to 12 s.");
     return {};
 }
 
@@ -152,6 +154,11 @@ bool UBreakBehavior::Execute_Implementation(UInteractionComponent *Component, co
 
 FString UCollapseBehavior::CheckTrigger(FGameplayTag) const
 {
+    if (!FMath::IsFinite(TerrainRadius) || TerrainRadius < 0)
+        return TEXT("The compressed crown radius must be finite and non-negative.");
+    if (!FMath::IsFinite(RestAngle) || RestAngle < 1 || RestAngle > 90 ||
+        !FMath::IsFinite(ReboundDegrees) || ReboundDegrees < 0 || ReboundDegrees > 10)
+        return TEXT("Check the rest angle (1..90 degrees) and rebound (0..10 degrees).");
     if (!PositiveInteractionValue(Exponent) || (!AutoLength && !PositiveInteractionValue(Length)) ||
         !PositiveInteractionValue(Radius) || !PositiveInteractionValue(Strength))
         return TEXT("Collapse needs positive length, radius and strength.");
@@ -179,9 +186,11 @@ bool UCollapseBehavior::Execute_Implementation(UInteractionComponent *Component,
     Hinge = G.Pivot;
     From = Origin.GetRotation();
     Cause.Direction = ResolveDirection(Origin, Event.Direction);
-    To = G.Target(Cause.Direction);
+    const auto Landing = G.SolveFall(*this, Cause.Direction);
+    BranchFloor = Landing.BranchFloor;
+    To = Landing.Rotation;
     Cause.Start = G.Start(*this);
-    Cause.Hit = G.Hit(*this, Cause.Direction);
+    Cause.Hit = Landing.Tip;
     return true;
 }
 
@@ -206,13 +215,26 @@ FVector UCollapseBehavior::ResolveDirection(const FTransform &Base, FVector Inpu
 
 FQuat UCollapseBehavior::ResolveRotation(const FQuat &Start, FVector Direction) const
 {
-    return FQuat::FindBetweenNormals(Start.GetUpVector(), Direction) * Start;
+    const FQuat Delta = FQuat::FindBetweenNormals(Start.GetUpVector(), Direction);
+    return (RestAngle >= 90 ? Delta : FQuat::Slerp(FQuat::Identity, Delta, RestAngle / 90.)) * Start;
 }
 
 float UCollapseBehavior::Progress(float Fraction) const
 {
     const float T = FMath::Clamp(Fraction, 0.f, 1.f);
-    return T >= 1 ? 1 : Curve ? FMath::Clamp(Curve->GetFloatValue(T), 0.f, 1.f) : FMath::Pow(T, Exponent);
+    if (T >= 1)
+        return 1;
+    if (Curve)
+        return FMath::Clamp(Curve->GetFloatValue(T), 0.f, 1.f);
+    if (ReboundDegrees <= 0)
+        return FMath::Pow(T, Exponent);
+    // Keep the authored lifetime and a single Landed event, after settling. The editor uses this same curve.
+    const float Contact = ContactFraction();
+    if (T <= Contact)
+        return FMath::Pow(T / Contact, Exponent);
+    const float Phase = (T - Contact) / (1.f - Contact);
+    const float Amplitude = FMath::Min(.18f, ReboundDegrees / FMath::Max(RestAngle, 1.f));
+    return 1.f - Amplitude * FMath::Abs(FMath::Sin(2.f * UE_PI * Phase)) * FMath::Exp(-3.6f * Phase) * 1.94f;
 }
 
 void UCollapseBehavior::Update_Implementation(UInteractionComponent *C, float)
@@ -330,6 +352,8 @@ UImpactBehavior::UImpactBehavior()
 }
 FString UImpactBehavior::CheckTrigger(FGameplayTag) const
 {
+    if (FeedbackOnly)
+        return {};
     if (!PositiveInteractionValue(Radius) || !PositiveInteractionValue(Strength) || !Output.IsValid() ||
         Targets == EInteractionGroup::None)
         return TEXT("Invalid impact geometry, filter, tag or strength");
@@ -337,7 +361,8 @@ FString UImpactBehavior::CheckTrigger(FGameplayTag) const
 }
 bool UImpactBehavior::Execute_Implementation(UInteractionComponent *C, const FInteractionEvent &E)
 {
-    C->SweepEvent(E, Segment, Targets, Radius, Output, Strength);
+    if (!FeedbackOnly)
+        C->SweepEvent(E, Segment, Targets, Radius, Output, Strength);
     return true;
 }
 
@@ -350,11 +375,18 @@ UAreaEffectBehavior::UAreaEffectBehavior()
 }
 FString UAreaEffectBehavior::CheckTrigger(FGameplayTag) const
 {
+    if (!FMath::IsFinite(ResidualMarkSeconds) || ResidualMarkSeconds < 0 || ResidualMarkSeconds > 20)
+        return TEXT("Residual mark duration must be in the range 0 to 20 s.");
     if (!PositiveInteractionValue(Radius) || !PositiveInteractionValue(Strength) || !Output.IsValid() ||
         Targets == EInteractionGroup::None || !PositiveInteractionValue(Period) || Period > Lifetime ||
         Lifetime / Period > 4096)
         return TEXT("Invalid area radius, filter, output or period");
     return {};
+}
+bool UAreaEffectBehavior::CoversPoint(FVector Point) const
+{
+    return Stacks > 0 && Path && !Point.ContainsNaN() && !Cause.Hit.ContainsNaN() &&
+        PositiveInteractionValue(Radius) && FVector::DistSquaredXY(Cause.Hit, Point) <= FMath::Square(double(Radius));
 }
 bool UAreaEffectBehavior::Execute_Implementation(UInteractionComponent *C, const FInteractionEvent &E)
 {
@@ -430,12 +462,34 @@ UExtinguishBehavior::UExtinguishBehavior()
 }
 FString UExtinguishBehavior::CheckTrigger(FGameplayTag) const
 {
+    if (!AreaTarget.IsNone())
+        return Seconds() > 0 || !Cancels.IsEmpty()
+            ? TEXT("A contact-based area extinguish must be instant and have no extra cancellations.") : FString();
     if (Clear.IsEmpty())
         return TEXT("Choose an effect tag to cancel");
     return {};
 }
-bool UExtinguishBehavior::Execute_Implementation(UInteractionComponent *C, const FInteractionEvent &)
+bool UExtinguishBehavior::CanStart_Implementation(UInteractionComponent *C, const FInteractionEvent &E) const
 {
+    if (AreaTarget.IsNone())
+        return true;
+    if (!E.HasContact || !IsValid(C))
+        return false;
+    const auto *Area = Cast<UAreaEffectBehavior>(C->Instances.FindRef(AreaTarget).Get());
+    return IsValid(Area) && Area->CoversPoint(E.Hit);
+}
+bool UExtinguishBehavior::Execute_Implementation(UInteractionComponent *C, const FInteractionEvent &E)
+{
+    if (!AreaTarget.IsNone())
+    {
+        // Revalidate after CanStart and any blueprint callbacks. Ending a specific zone
+        // cannot clear a second overlapping area or the independent fire on its owner.
+        auto *Area = Cast<UAreaEffectBehavior>(C->Instances.FindRef(AreaTarget).Get());
+        if (!E.HasContact || !IsValid(Area) || !Area->CoversPoint(E.Hit))
+            return false;
+        C->EndAction(Area, true);
+        return true;
+    }
     C->CancelEffects(Clear);
     return true;
 }

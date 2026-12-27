@@ -66,6 +66,7 @@ UInteractionPresentationDefinition *GroveLook::Profile(const UInteractionBehavio
 FString UInteractionPresentationDefinition::Diagnose() const
 {
     TSet<FName> Ids;
+    bool Spray = false, Soil = false, Shade = false;
     if (Tracks.IsEmpty())
         return TEXT("没有轨道，请指定表现资产");
     for (auto &T : Tracks)
@@ -74,8 +75,30 @@ FString UInteractionPresentationDefinition::Diagnose() const
             return T.TrackId.ToString() + TEXT(" 轨道名称缺失或重复");
         Ids.Add(T.TrackId);
         using M = EGroveModule;
+        if (T.Motion == EGroveMotion::ContactShade)
+        {
+            if (Shade || T.Module != M::Ground || T.Phase != EGroveVisualPhase::Start ||
+                T.Count != 1 || T.Start != 0 || !T.GroundProjection)
+                return T.TrackId.ToString() + TEXT(" 贴地阴影只允许一条无延迟、指定投影材质的起始地面轨道");
+            Shade = true;
+        }
+        if (T.Motion == EGroveMotion::Runoff)
+        {
+            const bool Droplets = T.Module == M::Debris && T.Anchor == EGrovePoint::Hit && !Spray && T.Count <= 48;
+            const bool Mark = T.Module == M::Ground && T.Anchor == EGrovePoint::Area && Spray && !Soil &&
+                T.GroundProjection && T.Count == 1;
+            if ((!Droplets && !Mark) || T.Phase != EGroveVisualPhase::Start || T.Start != 0)
+                return T.TrackId.ToString() + TEXT(" 水花使用起始期的命中碎屑轨道（最多48颗），地面湿痕轨道紧随其后");
+            Spray |= Droplets;
+            Soil |= Mark;
+        }
+        if (T.Motion == EGroveMotion::StemHeat &&
+            (T.Phase != EGroveVisualPhase::Active || T.Anchor != EGrovePoint::Area || T.Count != 1 ||
+             (T.Module != M::Ground && T.Module != M::Light)))
+            return T.TrackId.ToString() + TEXT(" 根部热量使用一条持续期的区域地表或灯光轨道");
         if (!FMath::IsFinite(T.Scale) || T.Scale < 0 || T.Count < 1 || T.Count > 64 || !FMath::IsFinite(T.Duration) ||
             T.Duration <= 0 || !FMath::IsFinite(T.Start) || T.Start < 0 || T.Offset.ContainsNaN() ||
+            !FMath::IsFinite(T.FlashRadius) || T.FlashRadius < 0 || T.FlashRadius > 64 ||
             (T.Module == M::Niagara && !T.System) || (T.Module == M::Audio && !T.Sound) ||
             ((T.Module == M::Cluster || T.Module == M::Debris || T.Module == M::Ground) && !T.Mesh) ||
             ((T.Module == M::Surface || T.Module == M::Ground || T.Module == M::Reveal) && !T.Material))

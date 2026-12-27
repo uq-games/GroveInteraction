@@ -6,5 +6,6 @@ public class GroveInteraction : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "GameplayTags", "Niagara", "RHI", "RenderCore", "AssetRegistry" });
+        PrivateDependencyModuleNames.Add("ImageCore");
     }
 }

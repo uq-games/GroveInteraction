@@ -1,6 +1,7 @@
 #include "Modules/ModuleManager.h"
 #if WITH_EDITOR
 #include "GameDelegates.h"
+#include "HAL/FileManager.h"
 #include "Misc/PackageName.h"
 #endif
 

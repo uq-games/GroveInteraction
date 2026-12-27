@@ -1,14 +1,46 @@
 #include "Interaction/Interaction.h"
+#include "Interaction/InteractionRuleCheck.h"
 #include "Interaction/PresentationPlayer.h"
+#include "GroveContactShade.h"
+#include "Components/DecalComponent.h"
 #include "RHI.h"
 #include "NiagaraSystem.h"
 #include "Sound/SoundBase.h"
 #include "Components/SceneComponent.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "UObject/StrongObjectPtr.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "HAL/IConsoleManager.h"
+#include <type_traits>
+
+namespace
+{
+TAutoConsoleVariable<int32> NativeTimers(TEXT("gis.NativeTimers"), 1,
+    TEXT("Elide empty native Update callbacks without skipping expiry. 0 dispatches every update."));
+
+// An exact class test is intentional. Third-party C++ and Blueprint subclasses always
+// receive Update even when their parent is timer-only. Adding a native override to a
+// built-in below also disables the shortcut at compile time.
+template <typename... Classes>
+bool IsNativeTimer(const UClass *Type)
+{
+    return ((Type == Classes::StaticClass() &&
+             std::is_same_v<decltype(&Classes::Update_Implementation),
+                            decltype(&UInteractionBehavior::Update_Implementation)>) || ...);
+}
+}
+
+bool UInteractionComponent::RefreshInteractionPosition()
+{
+    if (Handle && GetWorld())
+        if (auto *Bus = GetWorld()->GetSubsystem<UInteractionSubsystem>())
+            return Bus->RefreshPosition(Handle);
+    return false;
+}
 
 void UInteractionComponent::BeginPlay()
 {
@@ -37,7 +69,11 @@ void UInteractionComponent::Disconnect()
 {
     if (Handle && GetWorld())
         if (auto *Bus = GetWorld()->GetSubsystem<UInteractionSubsystem>())
+        {
+            if (GroundContactDecal)
+                FGroveContactShade::Remove(*this, *Bus);
             Bus->Unregister(Handle);
+        }
     Handle = 0;
     if(Visuals){Visuals->Clear();Visuals=nullptr;}
     ActivePath.Reset();
@@ -170,6 +206,8 @@ void UInteractionComponent::InitializeInteraction(bool RestoreScene, bool Reconn
         auto *B =
             DuplicateObject<UInteractionBehavior>(Template, this, MakeUniqueObjectName(this, Template->GetClass()));
         B->SetFlags(RF_Transient);
+        B->bNativeTimerOnly = IsNativeTimer<UFreezeBehavior, URegenerateBehavior, UBreakBehavior,
+            UImpactBehavior, UExtinguishBehavior, UExplodeBehavior, UPushBehavior>(B->GetClass());
         // Preserve callers that supply old FX fields explicitly on dynamically created templates.
         if(B->Presentation==EGrovePresentation::Auto&&!B->Style){
             if(const auto* Fire=Cast<UBurnBehavior>(B); Fire&&Fire->BurnFX)B->Presentation=EGrovePresentation::Legacy;
@@ -195,7 +233,22 @@ void UInteractionComponent::InitializeInteraction(bool RestoreScene, bool Reconn
     Handle = Bus->Register(Owner->GetRootComponent(), EInteractionGroup::Object,
                            FInteractionReceiver::CreateUObject(this, &UInteractionComponent::Receive));
     if (Handle)
+    {
         Bus->Components.Add(Handle, this);
+        if (GroundContactMaterial)
+            FGroveContactShade::Place(*this, *Bus);
+    }
+}
+
+bool UInteractionComponent::RefreshGroundContact()
+{
+    if (Handle && !Ending && !Resetting && IsRegistered() && GetWorld())
+        if (auto *Bus = GetWorld()->GetSubsystem<UInteractionSubsystem>())
+        {
+            FGroveContactShade::Remove(*this, *Bus);
+            return FGroveContactShade::Place(*this, *Bus);
+        }
+    return false;
 }
 
 void UInteractionComponent::TrackFX(UActorComponent *FX)
@@ -369,6 +422,9 @@ void UInteractionComponent::Finish(FGameplayTag FinalState, bool bHide)
     SetStateTag(FinalState, true);
     if (bHide && !GetOwner()->IsHidden())
     {
+        if (GroundContactDecal && GetWorld())
+            if (auto *Bus = GetWorld()->GetSubsystem<UInteractionSubsystem>())
+                FGroveContactShade::Remove(*this, *Bus);
         ChangedHidden = true;
         GetOwner()->SetActorHiddenInGame(true);
     }
@@ -400,6 +456,12 @@ void UInteractionComponent::StartAction(FName Id, const FInteractionEvent &E)
         return;
     }
     const auto Before=Tags;
+    // Hold the private overlay only across the synchronous cancel/execute boundary. A failed action,
+    // a callback destroying the actor, or an incompatible fracture never leaves a pending reference.
+    TStrongObjectPtr<UMaterialInstanceDynamic> SplitCoat;
+    const auto *Blast = Cast<UExplodeBehavior>(B);
+    if (Fracture && Visuals && (B->IsA<UBreakBehavior>() || (Blast && Blast->UseFracture)) && Visuals->HasPreviewSurface())
+        SplitCoat.Reset(Visuals->SurfaceForTransfer());
     if (!B->Cancels.IsEmpty()){
         TGuardValue<bool> Flag(Shattering,B->IsA<UBreakBehavior>()||B->IsA<UExplodeBehavior>());
         CancelEffects(B->Cancels);
@@ -433,7 +495,7 @@ void UInteractionComponent::StartAction(FName Id, const FInteractionEvent &E)
     auto Play=[&]{
         if(!B->LoadedStyle)return;
         if(!Visuals){Visuals=NewObject<UInteractionPresentationPlayer>(this);Visuals->Bind(GetOwner(),MeshComponent);}
-        Visuals->Play(B,B->Cause,Before,Tags,Again);
+        Visuals->Play(B,B->Cause,Before,Tags,Again,SplitCoat.Get());
         if(Visuals->Active())Bus->Watch(this);
     };
     if (B->Seconds() > 0)
@@ -463,7 +525,6 @@ bool UInteractionComponent::Advance(float Dt)
     const int32 Id = Handle;
     if (!Live(Id))
         return false;
-    if(Visuals&&Visuals->Active())Visuals->Advance(Dt);
     TArray<UInteractionBehavior *, TInlineAllocator<8>> Work;
     for (auto &P : Instances)
         if (P.Value->Stacks)
@@ -474,6 +535,18 @@ bool UInteractionComponent::Advance(float Dt)
             break;
         if (!B->Stacks || !B->Path)
             continue;
+        if (B->bNativeTimerOnly && NativeTimers.GetValueOnGameThread() != 0)
+        {
+            const float Span = B->Seconds();
+            B->Age = FMath::Min(Span, B->Age + Dt);
+            if (Span - B->Age < .00001f)
+            {
+                B->Age = Span;
+                // EndAction establishes the original chain and event guards for Ended and Cleanup.
+                EndAction(B, false);
+            }
+            continue;
+        }
         auto Path = B->Path;
         TGuardValue<FInteractionPath> G(ActivePath, Path);
         TGuardValue<FInteractionEvent> E(Current, B->Cause);
@@ -486,7 +559,15 @@ bool UInteractionComponent::Advance(float Dt)
         if (Live(Id) && B->Stacks && B->Age >= B->Seconds())
             EndAction(B, false);
     }
-    if(Visuals&&Visuals->Active())return true;
+    // Read the final pose after a collapse or push. A callback can unregister or reload the actor.
+    if (!Live(Id))
+        return false;
+    if (Visuals && Visuals->Active())
+    {
+        Visuals->Advance(Dt);
+        if (Visuals && Visuals->Active())
+            return true;
+    }
     for (auto &P : Instances)
         if (P.Value->Stacks)
             return true;
@@ -507,41 +588,18 @@ void UInteractionComponent::Receive(const FInteractionEvent &E, const FInteracti
     for (const auto &R : ActiveRules)
     {
         ++Index;
-        const TCHAR *Why = nullptr;
-        if (R.Trigger != E.Type)
-            Why = TEXT("type");
-        else if (!R.Matches(E.Type, E.Strength))
-            Why = TEXT("strength");
-        else if (!Tags.HasAll(R.Required))
-            Why = TEXT("missing state");
-        else if (!R.Any.IsEmpty() && !Tags.HasAny(R.Any))
-            Why = TEXT("no alternative");
-        else if (Tags.HasAny(R.Forbidden))
-            Why = TEXT("forbidden");
-        else if (!E.Context.HasAll(R.ContextRequired) ||
-                 (!R.ContextAny.IsEmpty() && !E.Context.HasAny(R.ContextAny)) || E.Context.HasAny(R.ContextForbidden))
-            Why = TEXT("context");
-        else
-            for (const auto &C : R.Conditions)
-            {
-                const auto *A = Values.Find(C.Key);
-                if (!A || !C.Pass(A->Value))
-                {
-                    Why = A ? TEXT("comparison") : TEXT("missing attribute");
-                    if (Bus->Tracing)
-                        Report(C.Key.ToString());
-                    break;
-                }
-            }
+        const auto Decision = GroveRules::Evaluate(R, E.Type, E.Strength, Tags, E.Context, Values);
         if (Bus->Tracing)
         {
+            if (Decision.Reason == GroveRules::EReason::MissingAttribute || Decision.Reason == GroveRules::EReason::Comparison)
+                Report(Decision.Attribute.ToString());
             FString Detail;
             for (auto T : R.Required)
                 if (!Tags.HasTag(T))
                     Detail += T.ToString();
-            Report(FString::Printf(TEXT("R%d %s %s"), Index, Why ? Why : TEXT("match"), *Detail));
+            Report(FString::Printf(TEXT("R%d %s %s"), Index, Decision.TraceLabel(), *Detail));
         }
-        if (Why)
+        if (Decision.Reason != GroveRules::EReason::Match)
             continue;
         Plan.Append(R.Actions);
         if (R.StopAfterMatch)

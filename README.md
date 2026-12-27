@@ -1,44 +1,69 @@
 # GroveInteraction
 
-**UE 5.9 · C++ · Runtime + Editor · v1.4.0**
+**UE 5.9 · C++ · Runtime + Editor · 1.5.0**
 
-给蓝图或场景里的普通物件添加一个 **Interaction** 组件，配置冰冻、燃烧、倒塌和连锁反应。在 Details 里换表现、拖动时间轴、检查落点，进入游戏后由同一套规则驱动。
+给场景物件添加 Interaction 组件，就能用命中位置、材质状态和冲击强度决定反馈。冷杉倒下时扫过木桶，爆炸又能打碎已冻结的岩石。每个物体只需声明自己接收哪些输入、满足什么条件，以及要执行的动作。
 
-[下载源码插件](https://github.com/uq-games/GroveInteraction/releases/download/v1.4.0/GroveInteraction.zip) · [观看 60 秒演示](https://github.com/uq-games/GroveInteraction/releases/download/v1.4.0/Demo60.mp4) · [Win64 演示](https://github.com/uq-games/GroveInteraction/releases/download/v1.4.0/Canopy-Win64.zip) · [完整游戏 Grovewatch](https://github.com/uq-games/Grovewatch) · [验证记录](https://github.com/uq-games/GroveInteraction/blob/v1.4.0/Docs/Validation.md)
+**[44 秒实机短片](https://github.com/uq-games/GroveInteraction/releases/download/v1.5.0/GroveInteraction-44s.mp4) · [Windows 试玩](https://github.com/uq-games/GroveInteraction/releases/download/v1.5.0/Canopy-Player-Win64.zip) · [1.5.0 下载](https://github.com/uq-games/GroveInteraction/releases/tag/v1.5.0) · [交互作品集](https://github.com/uq-games/GroveInteraction/releases/download/v1.5.0/Portfolio.zip)**
 
-![冰封岩石与编辑器工作流](https://raw.githubusercontent.com/uq-games/GroveInteraction/v1.4.0/Docs/Media/Freeze.jpg)
+[接入指南](Docs/Guide.md) · [原模预切](Docs/Fracture.md) · [性能实测](Docs/Results.md) · [验证与复现](Docs/Validation.md) · [更新记录](CHANGELOG.md)
 
-### 快速使用
+<picture>
+  <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/uq-games/GroveInteraction/v1.5.0/Docs/Media/Thermal150.webp">
+  <img width="100%" src="Docs/Media/Freeze150.jpg" alt="Canopy 实机，岩石从命中点结冰，受热开裂，轻击后破碎并复原">
+</picture>
 
-1. 下载 Release 中的 GroveInteraction.zip，解压到 UE 5.9 C++ 工程的 Plugins 目录。确认路径为 `Plugins/GroveInteraction/GroveInteraction.uplugin`。源码仓库本身也是插件根目录，使用 Git 克隆时先安装 Git LFS 并拉取所有二进制内容。
-2. 启用 Niagara 和 GroveInteraction，构建 Development Editor。打开任意 Actor 蓝图，添加 Static Mesh 和 Interaction，选「冰封碎裂」。在关卡中也可以直接给 StaticMeshActor 添加组件。
-3. 点「单看表现」，拖动进度，切换白霜与黑冰。点停止后从蓝图调用 Interact，先输入 `Grove.Input.Ice`，再输入 `Grove.Input.Impact`。强度 29 保持冰封，30 破坏，随后重聚。
-4. 若只想看效果，解压 Canopy-Win64.zip 后运行 Watch.cmd。程序按顺序展示 12 个样例并退出。交互式展厅见 [Grovewatch 下载页](https://github.com/uq-games/Grovewatch/releases/tag/v1.4.0)。
+**同样的 12 点冲击，为什么第二次能打碎岩石？** 解压试玩包，运行 `Explore.cmd`，按 `1 → Q → F`，第一次只留下凿痕。按 `E` 加热，在 2.5 秒内再按 `F`。换到场景 `3`，按 `H → Q → G`，跟踪倒树、两次爆炸和岩石碎裂之间的因果关系。
 
-### 从一个组件到十种反应
+| 点燃与倒伏 | 裂纹随碎块运动 |
+| --- | --- |
+| ![树干、火焰和着地反馈](Docs/Media/Fire150.jpg) | ![碎块保留临时表面](Docs/Media/Break150.jpg) |
 
-| 入口 | 能做什么 |
+以上画面来自独立示例 [Canopy](https://github.com/uq-games/Grovewatch/blob/v1.5.0/Examples/Canopy/README.md)。[同机位动态对照](https://github.com/uq-games/GroveInteraction/releases/download/v1.5.0/GroveInteraction-Motion.mp4) · [素材来源](https://github.com/uq-games/Grovewatch/blob/v1.5.0/Examples/Canopy/Sources.md) · [打包版测试记录](https://github.com/uq-games/Grovewatch/blob/v1.5.0/Docs/GroveInteraction/Validation/V1.5-Packaged.md)。林地和扫描模型随示例提供。插件自带不同的岩石、树和木桶，可在空白 C++ 工程使用。
+
+## 安装
+
+[插件源码](https://github.com/uq-games/GroveInteraction/releases/download/v1.5.0/GroveInteraction-1.5.0.zip) · [Win64 预编译插件](https://github.com/uq-games/GroveInteraction/releases/download/v1.5.0/GroveInteraction-Win64-5.9.0.zip) · [含插件的完整 Canopy 工程](https://github.com/uq-games/GroveInteraction/releases/download/v1.5.0/Canopy-source-1.5.0.zip)
+
+- **源码版**适用于 UE 5.9 C++ 工程。将解压后的 GroveInteraction 放到工程的 Plugins 目录，确认只有一层同名文件夹。启用 Niagara 和 GroveInteraction，编译 Development Editor。克隆源码仓库时需要 Git LFS。
+- **Win64 预编译版**适用于随包验证的 UE 5.9.0 引擎构建。关闭编辑器，把整份插件解压至项目的 Plugins 下，保留 Binaries 和 Intermediate，在项目中显式启用 Grove Interaction 与 Niagara。预编译版默认关闭，避免纯蓝图工程打包时遗漏插件。打包需要 Win64 C++ 构建工具，详见预编译包内的 INSTALL-Win64.md。引擎构建不兼容时使用源码版重新编译。两版只选一个，升级前先保存项目里的自定义改动。
+
+## 试一次热冲击
+
+1. 打开「窗口 → 交互预设」，选择「热冲击岩石」，点「试算规则」。保持强度 12，先选冻结，再取消冻结并选脆化。观察下方的动作计划。
+2. 在一个带不透明静态网格的 Actor 上添加 **Interaction**，选中组件，在 Details 点「热冲击」。想获得模型专属碎块，可用「预切并应用…」创建一份资产并保存。
+3. 给组件传入 `Grove.Input.Ice`，再用强度 12 的 `Grove.Input.Impact` 轻击。冰屑飞溅，物体仍然完整。传入 `Grove.Input.Fire` 后，在 2.5 秒内重复相同轻击，岩石会破碎并重组。冻结时也可以直接用强度 30 重击。
+4. 观察输入和几何条件。攻击系统有实际命中结果时调用 `InteractAt`。只有标签和强度时调用 `Interact`。切换表现、声音或画质不会重发一次命中。
+
+![同一力度下的脆化试算](Docs/Media/Probe150.png)
+
+试算只读取预设副本。左栏的项目预设和数量随宿主工程而变。右侧的 R 编号与运行时跟踪输出对应。
+
+## 代码入口
+
+| 模块 | 职责 |
 |---|---|
-| [InteractionComponent](Source/GroveInteraction/Private/InteractionComponent.cpp) | 每个物件独立持有状态和运行实例。先生成匹配快照，再执行行为。 |
-| [行为](Source/GroveInteraction/Private/InteractionBehavior.cpp) | 燃烧、冻结、爆炸、破坏、倒塌、冲击、持续区域、击退、灭火和再生。 |
-| [总线](Source/GroveInteraction/Private/InteractionSubsystem.cpp) | 按世界隔离传播，限制每帧事件数，在同一路径去重。 |
-| [表现定义](Source/GroveInteraction/Public/Interaction/Presentation.h) | 每个风格 DataAsset 组合表面、Niagara、晶簇、碎片、地面、声音、灯光、重建代理。 |
-| [播放器](Source/GroveInteraction/Private/PresentationPlayer.cpp) | 从行为生命周期取得几何和状态，处理续期、取消、换模以及视听资源回收。 |
-| [编辑器](Source/GroveInteractionEditor/Private/PresentationRows.inl) | 自动发现项目中另存的表现资产。预览在临时副本上执行。 |
+| [组件](Source/GroveInteraction/Private/InteractionComponent.cpp) | 构建实例，匹配规则，处理续期、互斥、重载和清理。 |
+| [世界子系统](Source/GroveInteraction/Private/InteractionSubsystem.cpp) | 用队列投递事件，限制单链和每帧事件数，按世界维护二维空间网格。 |
+| [表现播放器](Source/GroveInteraction/Private/PresentationPlayer.cpp) | 在局部空间绑定命中，按材质槽分配表面层，调度 Niagara、灯光、拟音和碎片。 |
+| [碎块运动](Source/GroveInteraction/Private/GroveFragmentMotion.cpp) | 估计落点，选择支撑面，计算飞行和回弹，再用同一组网格回到原位。 |
+| [树冠接地](Source/GroveInteraction/Private/InteractionGeometry.cpp) | 推算转轴、七处地形支撑与倒伏角度，从已有高度样本为枝梢计算受压偏移。 |
+| [枝火传播](Source/GroveInteraction/Private/GroveFuelPath.h) | 缓存枝条插槽和局部曲线，从点火位置开始向枝端或树干传播。 |
+| [冰层实例化](Source/GroveInteraction/Private/GroveFrostRenderer.cpp) | 按世界、网格、材质与空间分组，管理实例句柄、进度校准与单体交接。 |
+| [预切工具](Source/GroveInteractionEditor/Private/GroveFractureTools.cpp) | 编辑器内进行 Voronoi 切分、闭合和体积检查，构建含子网格的数据资产。 |
+| [Details](Source/GroveInteractionEditor/Private/PresentationRows.inl) | 配置预设、切换风格并在临时副本上预览。 |
+| [交互预设](Source/GroveInteractionEditor/Private/InteractionPanels.cpp) | 通过「窗口 → 交互预设」按事件、行为和路径查找预设，检查规则优先级和配置异常。 |
 
-### 1.4 的模型适配
+## 接入边界
 
-表面层逐槽检查。树干的不透明槽可以覆冰，遮罩树叶、透明材质和已有逐槽 Overlay 保留原貌。整个物体已有 Overlay 时让出表面层。一个世界中同一组件网格仅允许一个运行时播放器持有表面，释放后其余活动播放器可接管。表面副本无碰撞、无导航、无投影。自定义表面材质需兼容 M_GI_Surface 的参数约定。
+- 支持单机和普通静态网格，树干应为可移动组件。碎块和粒子只承担表现。伤害、权威判定和网络复制由接入项目设计。
+- 9 份玩法预设、1 份早期树木配置、18 份表现定义。遮罩、透明材质和已有逐槽 Overlay 保留原貌。整个网格已有 Overlay 时让出表面。无查询碰撞时部分晶簇无法定位。
+- `gis.VisualQuality` 可设为 0、1、2，分别为关闭表现、低档、完整档。`gis.LightLimit` 限制每个世界的动态灯数。`gis.ScreenDetail` 控制小尺寸冰晶的数量。`gis.SpatialIndex` 可切换范围查询路径。
+- 先在副本中验证升级。自有配置建议另存至项目目录，避免覆盖插件原件。旧版 Legacy 行为仍可用。
 
-移动中的物件按局部命中点扩散。再生时暂时移除网格，时钟继续走，目标恢复后按剩余进度重建。晶簇依赖表面查询，缺碰撞时可能只有霜层。带遮罩的槽不会长出完整的冰壳。物理击退需要有效 CharacterMovement 或模拟物理的根组件。首版定位单机、普通静态网格。更多用法见 [接入说明](https://github.com/uq-games/GroveInteraction/blob/v1.4.0/Docs/Guide.md)。
+## 早期版本的接入记录
 
-![蓝图 Details](https://raw.githubusercontent.com/uq-games/GroveInteraction/v1.4.0/Docs/Media/Blueprint.jpg)
-
-## 内容与兼容
-
-Presets 放八套玩法规则。Presentation/Profiles 放独立表现定义，使用轨道配置材质、碎片、粒子、范围、声音及灯光。旧内容保留 Legacy 模式。升级前先复制资产，检查差异并在副本上预览。外部 Overlay 占用时保留原效果。透明材质不会强行覆冰。GIS.VisualQuality 支持 0、1、2 三档。用 gis.LightLimit 限制灯光数量。
-
-以下保留历史工作流说明。
+以下章节保留旧版配置示例。新工程优先按上方步骤操作。
 
 ## 从 1.2.0 更新
 
@@ -118,4 +143,4 @@ C->Interact(GroveTags::Impact, 30, FVector::ForwardVector);
 
 保留模块和反射路径。旧 BehaviorId 在 PostLoad 或解析时迁入 Actions 并开启 StopAfterMatch，旧本地数组在选择预设后仍保留。更新前备份，验证后在编辑器另存、重开。旧即时 Collapse 可保持 Lifetime=0；需要树干伤害时显式添加 Landed → Impact，原 Collapse 的 Radius 只保留兼容预览。二维查询忽略高度和遮挡。世界总线使用游戏时间，宿主可绑定 CanAdvance。无网络复制、预测、物理破坏、独立节点图或 GAS 依赖。
 
-依赖见两个 Build.cs。运行时使用 Core、CoreUObject、Engine、GameplayTags、Niagara。编辑器另外使用 Slate、UnrealEd、PropertyEditor、ToolMenus、AssetRegistry、AssetTools 等 UE 模块。包内含源码、描述、说明与 Tree、Presets、Presentation 下的 97 份资产。编译时使用本机引擎。
+依赖见两个 Build.cs。运行时使用 Core、CoreUObject、Engine、GameplayTags、Niagara 等模块。编辑器另外使用 Slate、UnrealEd、PropertyEditor、ToolMenus、AssetRegistry、AssetTools 和几何处理模块。包内含源码、描述、说明与 Tree、Presets、Presentation 下的 141 份资产。编译时使用本机引擎。

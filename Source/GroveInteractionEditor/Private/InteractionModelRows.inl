@@ -48,7 +48,8 @@ TArray<FInteractionRule> MissingInputs(FSession S)
         if(!B || B==Burn || B==Fall || S->View->Rules.ContainsByPredicate([&](auto& R){return R.Actions.Contains(B->BehaviorId)||R.BehaviorId==B->BehaviorId;}))continue;
         FGameplayTag Tag=GroveTags::Impact;float Min=30;
         if(B->IsA<UFreezeBehavior>()){Tag=GroveTags::Ice;Min=0;}
-        else if(B->IsA<UExtinguishBehavior>()){Tag=GroveTags::Water;Min=0;}
+        else if(auto* Clear=Cast<UExtinguishBehavior>(B)){
+            Tag=Clear->AreaTarget.IsNone()?GroveTags::Water.GetTag():GroveTags::WaterGround.GetTag();Min=0;}
         else if(B->IsA<UBurnBehavior>()||B->IsA<UExplodeBehavior>()){Tag=GroveTags::Fire;Min=0;}
         else if(B->IsA<UAreaEffectBehavior>()||B->IsA<UCollapseBehavior>())Tag=GroveTags::FireImpact;
         else if(B->IsA<URegenerateBehavior>()){Tag=GroveTags::Heat;Min=0;}
@@ -139,12 +140,15 @@ FString ModelSummary(FSession S)
     if (auto *F = FirstModelBehavior<UCollapseBehavior>(S))
     {
         const auto Dir = F->ResolveDirection(G.Initial, S->Input(Mesh->GetOwner()));
-        auto Tip = G.Hit(*F, Dir);
+        const auto Plan = G.SolveFall(*F, Dir);
+        const auto Tip = Plan.Tip;
         Info += FString::Printf(TEXT("\n%s %.1f cm · 枢轴 %s · 落点 %s · 整体转动"),
                                 F->AutoLength ? TEXT("自动") : TEXT("手动"), FVector::Dist2D(G.Start(*F), Tip),
                                 *G.Pivot.ToCompactString(), *Tip.ToCompactString());
         if (!F->AutoLength)
             Info += TEXT("（从 Actor 原点计算，可能偏离树梢）");
+        else if (F->TerrainRadius > 0)
+            Info += FString::Printf(TEXT("\n地面支撑 %d / 7 · 倒伏角 %.1f°"), Plan.Samples, Plan.Angle);
     }
     if (auto *B = FirstModelBehavior<UBurnBehavior>(S))
     {

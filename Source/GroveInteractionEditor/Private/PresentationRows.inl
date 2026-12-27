@@ -180,16 +180,20 @@ void Recipes(IDetailCategoryBuilder &Category, FSession S, FUtilities Tools)
     Bar->AddSlot()[Action(
         TEXT("冰封碎裂"), [Apply] { Apply(TEXT("FrostStone")); },
         TEXT("冰冻 + 达 30 的冲击 → 破坏、再生；水解冻。保留本层覆盖，可撤销。"))];
+    Bar->AddSlot()[Action(
+        TEXT("热冲击"), [Apply] { Apply(TEXT("ThermalStone")); },
+        TEXT("冰封后受火，或燃烧时受冰、水，进入 2.5 秒脆化。脆化时冲击 12 可碎裂，单独冰封需要 30。"))];
     Bar->AddSlot()[SNew(SComboButton)
                        .ButtonContent()[SNew(STextBlock).Text(Label(TEXT("玩法预设")))]
                        .OnGetMenuContent_Lambda([S, Apply] {
                            FMenuBuilder Menu(true, nullptr);
                            const TCHAR *Names[] = {TEXT("冰封碎裂"), TEXT("火药桶"),   TEXT("燃烧倒树"), TEXT("干草"),
-                                                   TEXT("火区"),     TEXT("击退目标"), TEXT("岩石"),     TEXT("热岩")};
+                                                   TEXT("火区"),     TEXT("击退目标"), TEXT("岩石"),     TEXT("热岩"),
+                                                   TEXT("热冲击")};
                            int I = 0;
                            for (auto Key :
                                 {TEXT("FrostStone"), TEXT("PowderBarrel"), TEXT("FireTree"), TEXT("DryGrass"),
-                                 TEXT("FirePatch"), TEXT("PushTarget"), TEXT("Rock"), TEXT("HotRock")})
+                                 TEXT("FirePatch"), TEXT("PushTarget"), TEXT("Rock"), TEXT("HotRock"), TEXT("ThermalStone")})
                            {
                                auto *D = LoadObject<UInteractionDefinition>(nullptr, *GroveLook::PresetPath(Key));
                                FString Tip = TEXT("保留本层修改与规则整组覆盖。应用后检查未解析的动作 ID。\n");

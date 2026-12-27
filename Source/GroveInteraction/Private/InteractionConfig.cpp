@@ -174,6 +174,9 @@ FString ValidateInteractions(const TArray<TObjectPtr<UInteractionBehavior>> &Beh
     }
     for (const auto &Pair : Lookup)
     {
+        if (const auto *Douse = Cast<UExtinguishBehavior>(Pair.Value); Douse && !Douse->AreaTarget.IsNone() &&
+            !Cast<UAreaEffectBehavior>(Lookup.FindRef(Douse->AreaTarget)))
+            return Pair.Key.ToString() + TEXT(" needs an area behavior named ") + Douse->AreaTarget.ToString();
         const FString Error = Pair.Value->CheckTrigger({});
         if (!Error.IsEmpty())
             return Pair.Key.ToString() + TEXT(": ") + Error;

@@ -39,10 +39,12 @@ namespace GroveTags
 {
 GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(FireImpact);
 GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(Water);
+GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(WaterGround);
 GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(Ice);
 GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(Landed);
 GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(Heat);
 GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(Frozen);
+GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(Brittle);
 GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(Falling);
 GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(Zone);
 GROVEINTERACTION_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(Restoring);
@@ -198,12 +200,21 @@ class GROVEINTERACTION_API UInteractionSubsystem : public UTickableWorldSubsyste
     GENERATED_BODY()
   public:
     TMap<EGroveModule,int32> VisualCounts;
+    int32 ContactShades = 0;
+    int32 BoughEmitters = 0;
+    // Only explicitly opted-in, stationary contacts. The subject holds the decal.
+    TArray<TSharedPtr<struct FGroveStaticShade>> RestingContacts;
+    UPROPERTY(Transient) TObjectPtr<class UGroveFrostRenderer> FrostRenderer;
     TMap<TWeakObjectPtr<UStaticMeshComponent>, TWeakObjectPtr<class UInteractionPresentationPlayer>> SurfaceOwners;
+    /** Local simulation seconds. Presentation never advances from wall time. */
+    double PresentationClock() const { return Clock; }
     virtual TStatId GetStatId() const override;
     virtual void Tick(float Dt) override;
     virtual void Deinitialize() override;
     virtual bool DoesSupportWorldType(EWorldType::Type Type) const override;
     int32 Register(USceneComponent *Position, EInteractionGroup Group, FInteractionReceiver Receiver);
+    /** Resync a handle after moving a component while its transform notifications were suppressed. */
+    bool RefreshPosition(int32 Handle);
     void Unregister(int32 Handle);
     FInteractionPath NewChain();
     void Send(int32 Source, int32 Target, FGameplayTag Tag, float Strength, FVector Direction,
@@ -216,6 +227,9 @@ class GROVEINTERACTION_API UInteractionSubsystem : public UTickableWorldSubsyste
     TArray<FInteractionRecord> History;
     TMap<int32, TWeakObjectPtr<UInteractionComponent>> Components;
     AActor *ResolveActor(int32 Id) const;
+    /** Game-thread snapshot for one debris plan. No receiver callbacks, event IDs or gameplay sweeps. */
+    void NearbyFractures(const FVector &Point, double Radius, const AActor *Ignore,
+                         TArray<UInteractionComponent *> &Out);
     void Sweep(int32 Source, EInteractionGroup Mask, FVector Start, FVector End, float Radius, FGameplayTag Tag,
                float Strength, FVector Direction, FInteractionPath Path = {},
                const FInteractionEvent *Geometry = nullptr);
@@ -227,12 +241,21 @@ class GROVEINTERACTION_API UInteractionSubsystem : public UTickableWorldSubsyste
     int32 MaxEventsPerFrame = 256;
     int64 Delivered = 0;
 
+    // Per-world counters. The linear path is also the reference implementation for profiling.
+    struct FSweepStats
+    {
+        int64 Indexed = 0, Linear = 0, Candidates = 0, Matches = 0;
+    };
+    FSweepStats SweepStats;
+
   private:
     struct FEndpoint
     {
         TWeakObjectPtr<USceneComponent> Position;
         EInteractionGroup Group;
         FInteractionReceiver Receiver;
+        FIntPoint Cell = FIntPoint::ZeroValue;
+        FDelegateHandle Moved;
     };
     struct FMessage
     {
@@ -243,9 +266,19 @@ class GROVEINTERACTION_API UInteractionSubsystem : public UTickableWorldSubsyste
     void Drain();
     bool Running() const;
     TMap<int32, FEndpoint> Endpoints;
+    using FCell = TArray<int32, TInlineAllocator<4>>;
+    TMap<FIntPoint, FCell> Grid;
+    FIntVector GridOrigin = FIntVector::ZeroValue;
+    int32 Untracked = 0;
+    void TrackPosition(int32 Handle, FEndpoint &Entry, USceneComponent *Body);
+    void MoveEndpoint(int32 Handle, const USceneComponent *Position);
+    void RemoveFromCell(FIntPoint Cell, int32 Handle);
+    bool GatherCandidates(FVector Start, FVector End, float Radius,
+                          TArray<FSetElementId, TInlineAllocator<64>> &Ids);
     TArray<FMessage> Queue, Timers;
     int32 LastHandle = 0, Head = 0, Remaining = 0;
     TArray<TWeakObjectPtr<UInteractionComponent>> Active;
+    TSet<TWeakObjectPtr<UInteractionComponent>> Watching;
     int64 LastChain = 0, LastEvent = 0;
     uint64 BudgetFrame = MAX_uint64;
     double Clock = 0;
@@ -257,6 +290,9 @@ UCLASS(Abstract, BlueprintType, Blueprintable, EditInlineNew, DefaultToInstanced
 class GROVEINTERACTION_API UInteractionBehavior : public UObject
 {
     GENERATED_BODY()
+    friend class UInteractionComponent;
+    // Derived on the live duplicate only. Never serialized or inherited as a Blueprint setting.
+    bool bNativeTimerOnly = false;
   public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Interaction")
     FName BehaviorId;
@@ -316,12 +352,30 @@ class GROVEINTERACTION_API UInteractionBehavior : public UObject
     virtual UWorld *GetWorld() const override;
 };
 
+/** Visual response only. A fuel choice must never alter the spread, damage or duration of a burn. */
+UENUM(BlueprintType)
+enum class EGroveBurnSurface : uint8
+{
+    Mineral,
+    Timber,
+    Staves
+};
+
 UCLASS(DisplayName = "Burn")
 class GROVEINTERACTION_API UBurnBehavior : public UInteractionBehavior
 {
     GENERATED_BODY()
   public:
     UBurnBehavior();
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Surface")
+    EGroveBurnSurface BurnSurface = EGroveBurnSurface::Mineral;
+    /** Retain four local scorch samples on opt-in timber materials after quenching. Zero leaves no residue. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Surface",
+              meta = (EditCondition = "BurnSurface == EGroveBurnSurface::Timber", ClampMin = 0, ClampMax = 60, Units = "s"))
+    float ScorchSeconds = 0;
+    /** Optional linear, non-virtual UV0 mask. Red is combustible, green is exposed seams, blue varies the heat. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Surface", meta = (EditCondition = "BurnSurface != EGroveBurnSurface::Mineral"))
+    TObjectPtr<UTexture2D> FuelMask;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anchor") EGroveAnchor Anchor = EGroveAnchor::Crown;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anchor", meta = (ClampMin = 0, ClampMax = 100))
     float HeightPercent = 84;
@@ -379,6 +433,12 @@ class GROVEINTERACTION_API UExplodeBehavior : public UInteractionBehavior
     float Radius = 330;
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Explosion", meta = (ClampMin = "0.01"))
     float Strength = 32;
+    /** Substitute the component's matching Fracture for the first immediate burst on full detail. */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Explosion")
+    bool UseFracture = false;
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Explosion",
+              meta = (EditCondition = "UseFracture", ClampMin = ".25", ClampMax = "12", Units = "s"))
+    float FragmentLifetime = 3.8f;
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Explosion")
     TObjectPtr<UNiagaraSystem> BlastFX;
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Explosion")
@@ -408,12 +468,24 @@ class GROVEINTERACTION_API UCollapseBehavior : public UInteractionBehavior
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") bool UseForward = false;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") bool RequireBasePivot = true;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") float Exponent = 2;
+    /** Final tilt from vertical. Leave room for the crown when a tree rests on its branches. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Collapse", meta = (ClampMin = "1", ClampMax = "90", Units = "deg"))
+    float RestAngle = 90;
+    /** Optional damped settling in the last part of the fall. Explicit animation curves take priority. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Collapse", meta = (ClampMin = "0", ClampMax = "10", Units = "deg"))
+    float ReboundDegrees = 0;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") TObjectPtr<UCurveFloat> Curve;
     FVector ResolveDirection(const FTransform &Base, FVector Input) const;
     FQuat ResolveRotation(const FQuat &Start, FVector Direction) const;
+    float ContactFraction() const { return !Curve && ReboundDegrees > 0 ? .836f : 1.f; }
     float Progress(float Fraction) const;
     // False preserves authored 1.1 distances. New tree presets opt in.
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Collapse") bool AutoLength = false;
+    /** Optional compressed crown radius, in world cm. For upright bottom-hinged meshes,
+     * probe the ground once at launch. RestAngle remains an upper limit. Zero disables probes. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Collapse",
+              meta = (ClampMin = "0", Units = "cm", EditCondition = "AutoLength && Pivot == EGrovePivot::Bottom"))
+    float TerrainRadius = 0;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Collapse") EGrovePivot Pivot = EGrovePivot::Bottom;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Collapse") FName PivotSocket;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Collapse") FVector LocalPivot = FVector::ZeroVector;
@@ -422,6 +494,7 @@ class GROVEINTERACTION_API UCollapseBehavior : public UInteractionBehavior
     FQuat From, To;
     TWeakObjectPtr<UStaticMeshComponent> FallingMesh;
     TWeakObjectPtr<UStaticMesh> FallingAsset;
+    FVector4f BranchFloor{0, 0, 0, 0};
     bool UsesMesh = false;
     virtual void Renew(UInteractionComponent *, const FInteractionEvent &) override;
     virtual void Update_Implementation(UInteractionComponent *, float) override;
@@ -456,6 +529,10 @@ class GROVEINTERACTION_API UImpactBehavior : public UInteractionBehavior
     GENERATED_BODY()
   public:
     UImpactBehavior();
+    /** Point feedback for a glancing hit. Does not query or send an event to other interactables. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction")
+    bool FeedbackOnly = false;
+    /** Area radius in cm, or the visible fissure radius for feedback-only hits on a frozen shell. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") float Radius = 80;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") float Strength = 30;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") bool Segment = true;
@@ -473,6 +550,13 @@ class GROVEINTERACTION_API UAreaEffectBehavior : public UInteractionBehavior
   public:
     UAreaEffectBehavior();
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") float Radius = 200;
+    /** Optional cooling footprint after the last pulse. It can no longer propagate events. */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Presentation",
+              meta = (ClampMin = "0", ClampMax = "20", Units = "s"))
+    float ResidualMarkSeconds = 0;
+    /** The same horizontal radius used by the local area pulses. */
+    UFUNCTION(BlueprintPure, Category = "Interaction")
+    bool CoversPoint(FVector Point) const;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") float Period = .5f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") float Strength = 2;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction")
@@ -510,7 +594,12 @@ class GROVEINTERACTION_API UExtinguishBehavior : public UInteractionBehavior
     GENERATED_BODY()
   public:
     UExtinguishBehavior();
+    /** If specified, require a contact within this active area and end only that behavior.
+     * An empty name keeps the normal tag-based Clear behavior. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction")
+    FName AreaTarget = NAME_None;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interaction") FGameplayTagContainer Clear;
+    virtual bool CanStart_Implementation(UInteractionComponent *, const FInteractionEvent &) const override;
     virtual bool Execute_Implementation(UInteractionComponent *, const FInteractionEvent &) override;
     virtual FString CheckTrigger(FGameplayTag) const override;
 };
@@ -599,6 +688,15 @@ class GROVEINTERACTION_API UInteractionComponent : public UActorComponent
     UFUNCTION(BlueprintCallable,Category="Interaction") void InteractAt(FGameplayTag Input,float Strength,FVector Direction,FVector Point,FVector Normal);
     // Local component name only. Never copy resolved scene objects into a Definition.
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Interaction") FName MeshComponent;
+    /** Presentation only. All gameplay, tags and collision remain on the original actor. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Presentation") TObjectPtr<UGroveFracturePattern> Fracture;
+    /** Optional footprint under a stationary, intact fracture model. Use M_GI_Seat. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Presentation")
+    TObjectPtr<UMaterialInterface> GroundContactMaterial;
+    /** Reproject after moving a prop or after its floor has finished registering. */
+    UFUNCTION(BlueprintCallable, Category = "Interaction|Presentation") bool RefreshGroundContact();
+    UPROPERTY(Transient, BlueprintReadOnly, Category = "Presentation")
+    TObjectPtr<class UDecalComponent> GroundContactDecal;
     // Keep legacy local arrays dormant while using a preset.
     virtual void PostLoad() override;
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Interaction",
@@ -633,6 +731,9 @@ class GROVEINTERACTION_API UInteractionComponent : public UActorComponent
     int32 Explosions = 0;
     UFUNCTION(BlueprintCallable, Category = "Interaction")
     void Interact(FGameplayTag Input, float Strength = 2.f, FVector Direction = FVector::ZeroVector);
+    /** Only needed after moving an independently unregistered root or inside a deferred movement scope. */
+    UFUNCTION(BlueprintCallable, Category = "Interaction")
+    bool RefreshInteractionPosition();
     UFUNCTION(BlueprintCallable, Category = "Interaction")
     void ResetInteraction();
     /** Rebuild rules and cancel active effects without returning the actor to its spawn transform. */
@@ -693,6 +794,7 @@ class GROVEINTERACTION_API UInteractionComponent : public UActorComponent
   private:
     void Receive(const FInteractionEvent &Event, const FInteractionPath &Path);
     friend class UCollapseBehavior;
+    friend class UExtinguishBehavior;
     void ApplyTilt(const FTransform &Pose);
     void RestoreTilt();
     void InitializeInteraction(bool RestoreScene, bool Reconnecting = false);

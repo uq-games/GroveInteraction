@@ -190,6 +190,8 @@ void FPreview::PreviewPlan(TArray<FName> Plan)
  VisualIds.Reset();return;
  }
  Span=FMath::Max(Span,B->Seconds()>0?B->Seconds()+.91f:1.75f);
+ if(auto* Blast=Cast<UExplodeBehavior>(B);Blast&&Blast->UseFracture&&Source->Fracture)
+ Span=FMath::Max(Span,FMath::Clamp(Blast->FragmentLifetime,.25f,12.f));
  }
  TInlineComponentArray<UStaticMeshComponent*> Models(Owner);
  Models.Remove(Target);Models.Insert(Target,0);
@@ -222,6 +224,7 @@ void FPreview::Sample(float Time,bool Reset)
  auto* Player=PreviewPlayer.Get();
  if(Time<Elapsed||Reset){
  Elapsed=0;Player->Bind(Actor.Get(),Source->MeshComponent,true,Target);
+ Player->PreviewFracture=Source->Fracture;
  Player->Audible=Sound&&Playing;
  for(auto& Copy:Copies)Copy->SetVisibility(true);
  for(int i=0;i<Copies.Num();++i)Copies[i]->SetWorldTransform(Relative[i]*Actor->GetActorTransform());
@@ -396,7 +399,7 @@ void FPreview::Changed()
                 Message = G.Problem();
                 return;
             }
-            const FQuat To = G.Target(F->ResolveDirection(Base, Input(Owner)));
+            const FQuat To = G.SolveFall(*F, F->ResolveDirection(Base, Input(Owner))).Rotation;
             Base = FInteractionGeometry::Pose(Base, G.Pivot,
                                               FQuat::Slerp(Base.GetRotation(), To, F->Progress(PreviewPlayer.IsValid()?Elapsed/FMath::Max(.01f,F->Seconds()):Fraction)));
             for (int32 I = 0; I < Copies.Num(); ++I)
